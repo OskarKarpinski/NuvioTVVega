@@ -59,6 +59,7 @@ const NATIVE_PREROLL_TIMEOUT_MS = 20000;
 const PROGRESS_STALL_MS = 25000;
 const STATUS_POLL_MS = 100;
 const LOG_POLL_MS = 1500;
+const PROGRESS_LOG_MS = 5000;
 const MAX_NATIVE_LOGS = 40;
 const MAX_PROXY_LOG_CHARS = 8000;
 const WEBVIEW_MAIN_URL = 'file:///pkg/assets/web/index.html';
@@ -73,7 +74,7 @@ const WAIT_CANCELLED = 'Playback preparation cancelled';
 const SUPERSEDED = 'Segment build superseded';
 // Start building the following bounded segment early enough that the native
 // remount at the boundary costs only a few frames. The native side caps each
-// segment at 192 MiB, regardless of how many minutes that represents.
+// segment at 160 MiB, regardless of how many minutes that represents.
 const PREPARE_NEXT_AHEAD_SEC = 60;
 
 type AudioTrackMetadata = {
@@ -690,6 +691,7 @@ export const App = () => {
   const startStatusPolling = useCallback(
     (sessionId: string, generation: number) => {
       stopProxyPolling();
+      let lastProgressLogAt = 0;
       proxyPollRef.current = setInterval(() => {
         if (
           generation !== sourceGenerationRef.current ||
@@ -698,11 +700,23 @@ export const App = () => {
           stopProxyPolling();
           return;
         }
-        readStatus(sessionId);
+        const status = readStatus(sessionId);
+        const now = Date.now();
+        if (status && now - lastProgressLogAt >= PROGRESS_LOG_MS) {
+          lastProgressLogAt = now;
+          pushNativeLog(
+            'segment_progress',
+            `phase=${status.phase || status.state || '-'} bytes=${
+              status.bytesWritten ?? '-'
+            } done=${status.segmentDone ?? '-'} gen=${
+              status.generationInFlight ?? '-'
+            }`,
+          );
+        }
         sendAudioTracks();
       }, LOG_POLL_MS);
     },
-    [readStatus, sendAudioTracks, stopProxyPolling],
+    [pushNativeLog, readStatus, sendAudioTracks, stopProxyPolling],
   );
 
   const mountPlaybackFile = useCallback(

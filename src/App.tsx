@@ -11,6 +11,7 @@ import NuvioMediaProxy, {
   MediaProxyStatus,
 } from './turbo-modules/nuviomediaproxy';
 import {formatProxyHeaders} from './mediaSourceProbe';
+import {nativeStrings} from './nativeStrings';
 import {
   SslErrorData,
   WebViewErrorEvent,
@@ -54,6 +55,7 @@ const INJECTED_PRELOAD_JS = `
 `;
 
 const {width: WINDOW_WIDTH, height: WINDOW_HEIGHT} = Dimensions.get('window');
+const NATIVE_TEXT = nativeStrings();
 
 const NATIVE_PREROLL_TIMEOUT_MS = 20000;
 const PROGRESS_STALL_MS = 25000;
@@ -119,6 +121,12 @@ export const App = () => {
   const [showCaptions, setShowCaptions] = useState<boolean>(true);
   const [autoplay, setAutoplay] = useState<boolean>(true);
   const [webviewFailed, setWebviewFailed] = useState<string | null>(null);
+  const [nativeVideoRect, setNativeVideoRect] = useState({
+    x: 0,
+    y: 0,
+    width: WINDOW_WIDTH || 1920,
+    height: WINDOW_HEIGHT || 1080,
+  });
 
   // There is exactly one proxy session per source. Each ffmpeg run fetches one
   // bounded segment from the network into a complete local MKV. <Video> only
@@ -154,6 +162,7 @@ export const App = () => {
   const sourceUrlRef = useRef<string>('');
   const sourceHeadersRef = useRef<Record<string, string> | null>(null);
   const selectedAudioTrackRef = useRef<number>(-1);
+  const selectedTextTrackRef = useRef<number>(-1);
   const audioTrackCountRef = useRef<number>(0);
   // ffmpeg resets timestamps to zero for every rebuilt playback file, so all
   // times reported to the web UI are offset by the requested source position.
@@ -437,6 +446,23 @@ export const App = () => {
     },
     [pushNativeLog],
   );
+
+  const applySelectedTextTrack = useCallback(() => {
+    const index = selectedTextTrackRef.current;
+    const list = videoRef.current?.textTracks;
+    if (!list || typeof list.length !== 'number') {
+      return;
+    }
+    try {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i]) {
+          list[i].mode = i === index ? 'showing' : 'disabled';
+        }
+      }
+    } catch (err: any) {
+      logControlFailure('applySelectedTextTrack', err);
+    }
+  }, [logControlFailure]);
 
   const reportedTime = useCallback(() => {
     const value = Number(videoRef.current?.currentTime ?? 0);
@@ -1234,7 +1260,14 @@ export const App = () => {
       sourceHeadersRef.current = headers;
       sourceBaseTimeRef.current = 0;
       sourceDurationSecRef.current = 0;
+      setNativeVideoRect({
+        x: 0,
+        y: 0,
+        width: WINDOW_WIDTH || 1920,
+        height: WINDOW_HEIGHT || 1080,
+      });
       selectedAudioTrackRef.current = -1;
+      selectedTextTrackRef.current = -1;
       audioTrackCountRef.current = 0;
       pendingSourceRef.current = {
         url,
@@ -1378,6 +1411,7 @@ export const App = () => {
               typeof payload.index === 'number'
             ) {
               try {
+                selectedTextTrackRef.current = payload.index;
                 const list = videoRef.current.textTracks;
                 setShowCaptions(true);
                 for (let i = 0; i < list.length; i++) {
@@ -1397,6 +1431,9 @@ export const App = () => {
           case 'setSilentSubtitle':
             try {
               const silent = Boolean(payload.silent);
+              if (silent) {
+                selectedTextTrackRef.current = -1;
+              }
               setShowCaptions(!silent);
               const list = videoRef.current?.textTracks;
               if (list && typeof list.length === 'number') {
@@ -1461,7 +1498,31 @@ export const App = () => {
             sourceHeadersRef.current = null;
             sourceBaseTimeRef.current = 0;
             sourceDurationSecRef.current = 0;
+            selectedTextTrackRef.current = -1;
+            setNativeVideoRect({
+              x: 0,
+              y: 0,
+              width: WINDOW_WIDTH || 1920,
+              height: WINDOW_HEIGHT || 1080,
+            });
             break;
+          case 'displayRect': {
+            const rect = payload.rect;
+            if (rect && typeof rect === 'object') {
+              const width = Math.max(1, Number(rect.width) || WINDOW_WIDTH || 1920);
+              const height = Math.max(
+                1,
+                Number(rect.height) || WINDOW_HEIGHT || 1080,
+              );
+              setNativeVideoRect({
+                x: Math.max(0, Number(rect.x) || 0),
+                y: Math.max(0, Number(rect.y) || 0),
+                width,
+                height,
+              });
+            }
+            break;
+          }
           default:
             break;
         }
@@ -1528,15 +1589,24 @@ export const App = () => {
   return (
     <View style={styles.container}>
       {videoUrl ? (
-        <View style={styles.nativeVideoContainer}>
+        <View
+          style={[
+            styles.nativeVideoContainer,
+            {
+              left: nativeVideoRect.x,
+              top: nativeVideoRect.y,
+              width: nativeVideoRect.width,
+              height: nativeVideoRect.height,
+            },
+          ]}>
           <Video
             ref={videoRef}
             key={`${playbackKey}:${videoUrl}`}
             src={videoUrl}
             autoplay={autoplay}
             preload="auto"
-            width={WINDOW_WIDTH || 1920}
-            height={WINDOW_HEIGHT || 1080}
+            width={nativeVideoRect.width}
+            height={nativeVideoRect.height}
             controls={false}
             playsInline={true}
             showCaptions={showCaptions}
@@ -1565,6 +1635,7 @@ export const App = () => {
                 'canplay',
                 `dur=${videoRef.current?.duration ?? '-'}`,
               );
+              applySelectedTextTrack();
               sendEventToWeb({
                 name: 'canplay',
                 duration: reportedDuration(),
@@ -1582,6 +1653,7 @@ export const App = () => {
                 'loadedmetadata',
                 `dur=${videoRef.current?.duration ?? '-'}`,
               );
+              applySelectedTextTrack();
               sendEventToWeb({
                 name: 'loadedmetadata',
                 duration: reportedDuration(),
@@ -1651,7 +1723,7 @@ export const App = () => {
         style={styles.webview}
         allowFileAccess
         allowSystemKeyEvents
-        allowsDefaultMediaControl={false}
+        allowsDefaultMediaControl={true}
         domStorageEnabled
         hasTVPreferredFocus
         javaScriptEnabled
@@ -1714,7 +1786,7 @@ export const App = () => {
       />
       {webviewFailed ? (
         <View style={styles.webviewError}>
-          <Text style={styles.webviewErrorTitle}>Nuvio could not start</Text>
+          <Text style={styles.webviewErrorTitle}>{NATIVE_TEXT.title}</Text>
           <Text style={styles.webviewErrorMessage}>{webviewFailed}</Text>
           <Pressable
             focusable
@@ -1729,13 +1801,13 @@ export const App = () => {
                 // still exit with the button below.
               }
             }}>
-            <Text style={styles.webviewErrorButtonText}>Try again</Text>
+            <Text style={styles.webviewErrorButtonText}>{NATIVE_TEXT.tryAgain}</Text>
           </Pressable>
           <Pressable
             focusable
             style={styles.webviewErrorButton}
             onPress={() => BackHandler.exitApp()}>
-            <Text style={styles.webviewErrorButtonText}>Exit</Text>
+            <Text style={styles.webviewErrorButtonText}>{NATIVE_TEXT.exit}</Text>
           </Pressable>
         </View>
       ) : null}
@@ -1746,7 +1818,7 @@ export const App = () => {
 const styles = StyleSheet.create({
   container: {flex: 1, backgroundColor: '#000000'},
   nativeVideoContainer: {
-    ...StyleSheet.absoluteFillObject,
+    position: 'absolute',
     backgroundColor: '#000000',
     overflow: 'hidden',
     zIndex: 0,

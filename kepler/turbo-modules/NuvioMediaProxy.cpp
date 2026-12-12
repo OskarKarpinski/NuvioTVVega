@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
@@ -808,6 +810,19 @@ pid_t launchStage(const std::vector<std::string>& argv,
   return pid;
 }
 
+bool isMp4FamilyUrl(const std::string& url) {
+  std::string path = url;
+  const size_t query = path.find_first_of("?#");
+  if (query != std::string::npos) {
+    path = path.substr(0, query);
+  }
+  path = toLowerCopy(path);
+  return path.size() >= 4 &&
+         (path.compare(path.size() - 4, 4, ".mp4") == 0 ||
+          path.compare(path.size() - 4, 4, ".m4v") == 0 ||
+          path.compare(path.size() - 4, 4, ".mov") == 0);
+}
+
 /**
  * One ffmpeg invocation fetches one bounded segment straight from the remote
  * URL. There is no local master and no HTTP range handling of our own: -ss
@@ -840,8 +855,14 @@ std::vector<std::string> buildSegmentCommand(const std::string& url,
   argv.push_back("0:v:0");
   argv.push_back("-map");
   argv.push_back("0:a?");
-  argv.push_back("-map");
-  argv.push_back("0:s?");
+  // MP4/MOV text subtitles (mov_text) cannot be copied into Matroska; a failed
+  // subtitle mux would abort the whole remux. Keep subtitles only for
+  // containers whose subtitle codecs Matroska accepts (MKV, TS, etc.).
+  const bool includeSubtitles = !isMp4FamilyUrl(url);
+  if (includeSubtitles) {
+    argv.push_back("-map");
+    argv.push_back("0:s?");
+  }
   // Every audio stream becomes Opus, a format Vega decodes in software, so
   // playback never depends on guessing what the platform supports.
   argv.push_back("-c:v");
@@ -852,8 +873,10 @@ std::vector<std::string> buildSegmentCommand(const std::string& url,
   argv.push_back("128k");
   argv.push_back("-ac");
   argv.push_back("2");
-  argv.push_back("-c:s");
-  argv.push_back("copy");
+  if (includeSubtitles) {
+    argv.push_back("-c:s");
+    argv.push_back("copy");
+  }
   // Leave exactly one default audio track so Vega does not reconfigure its
   // pipeline in a loop. This also applies to the first segment, whose track
   // count is not known to JS yet: stream 0 is the deterministic default there.
@@ -1130,7 +1153,36 @@ void stopSession(const std::shared_ptr<ProxySession>& session) {
 
 } // namespace
 
+/**
+ * A crashed or force-stopped app can leave bounded segment files in /tmp.
+ * Remove only old, inactive Nuvio files so a fresh launch cannot accumulate
+ * hundreds of megabytes across failed sessions.
+ */
+void cleanupStaleProxyFiles() {
+  DIR* dir = opendir("/tmp");
+  if (dir == nullptr) {
+    return;
+  }
+  const time_t now = time(nullptr);
+  while (dirent* entry = readdir(dir)) {
+    const std::string name = entry->d_name;
+    if (name.rfind("nuvio-proxy-", 0) != 0) {
+      continue;
+    }
+    const std::string path = "/tmp/" + name;
+    struct stat info {};
+    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+      continue;
+    }
+    if (now - info.st_mtime > 6 * 60 * 60) {
+      unlink(path.c_str());
+    }
+  }
+  closedir(dir);
+}
+
 NuvioMediaProxy::NuvioMediaProxy() {
+  cleanupStaleProxyFiles();
   // Verifies that the packaged binary resolves only the packaged libav* build.
   std::string output;
   std::string errorOutput;

@@ -13,11 +13,12 @@
     "lint": "eslint src test --ext .ts,.tsx",
     "lint:fix": "eslint src test --ext .ts,.tsx --fix",
     "sync-web": "node ./scripts/sync-web.mjs",
-    "build:release": "npm run sync-web && react-native build-vega --build-type Release",
-    "build:debug": "npm run sync-web && react-native build-vega --build-type Debug",
+    "build:release": "npm run build:web && npm run sync-web && react-native build-vega --build-type Release",
+    "build:debug": "npm run build:web && npm run sync-web && react-native build-vega --build-type Debug",
     "build:app": "npm-run-all build:release",
     "build": "npm-run-all build:release",
-    "release": "npm-run-all lint test build:app"
+    "release": "npm-run-all lint test build:app",
+    "build:web": "npm --prefix ../NuvioTVSmart run build"
   },
   "dependencies": {
     "@amazon-devices/react-native-kepler": "~4.0.0",

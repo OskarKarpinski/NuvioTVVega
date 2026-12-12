@@ -2,11 +2,16 @@ schema-version = 1
 
 [package]
 title = "Nuvio TV"
-version = "1.4.6"
+version = "1.5.9"
 # Floor so local builds pass vpt validate; pass an increasing --build-number for every Appstore upload.
-build-number = 38
+build-number = 39
 id = "com.nuvio.tv.vega"
 icon = "@image/default_app_icon.png"
+
+# WebView 4.0.2+ blocks plain-HTTP requests by default. The web UI talks to
+# user-configured addons and image hosts, which are not guaranteed to be HTTPS.
+[network-traffic-policy.cleartext]
+allowed-domains = ["*"]
 
 [os.version]
 min = "2.0"

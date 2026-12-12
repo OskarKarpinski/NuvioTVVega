@@ -51,6 +51,8 @@ export type MediaProxyStatus = {
   log: string;
   /** JSON array of audio streams discovered from ffmpeg's stream list. */
   audioTracks?: string;
+  /** Full source duration in seconds; 0 when ffmpeg reports no duration. */
+  sourceDurationSec?: number;
   selfTest?: string;
   /** Generation of the last fully written segment. */
   playbackGeneration: number;

@@ -88,6 +88,8 @@ struct ProxySession {
   std::string error;
   /** JSON array of audio streams discovered from the segment's stream list. */
   std::string audioTracksJson = "[]";
+  /** Full source duration reported by ffmpeg; 0 for live/unknown streams. */
+  double sourceDurationSec = 0;
   std::vector<std::string> tempFiles;
   std::vector<std::string> logFiles;
 
@@ -485,6 +487,21 @@ std::vector<AudioTrackMetadata> parseAudioTracks(const std::string& log) {
   return tracks;
 }
 
+double parseSourceDuration(const std::string& log) {
+  const size_t marker = log.find("Duration: ");
+  if (marker == std::string::npos) {
+    return 0;
+  }
+  int hours = 0;
+  int minutes = 0;
+  double seconds = 0;
+  const std::string value = log.substr(marker + 10, 32);
+  if (std::sscanf(value.c_str(), "%d:%d:%lf", &hours, &minutes, &seconds) != 3) {
+    return 0;
+  }
+  return hours * 3600.0 + minutes * 60.0 + seconds;
+}
+
 std::string audioTracksToJson(const std::vector<AudioTrackMetadata>& tracks) {
   std::ostringstream out;
   out << '[';
@@ -512,6 +529,17 @@ long long fileSize(const std::string& path) {
     return -1;
   }
   return static_cast<long long>(info.st_size);
+}
+
+std::string readHead(const std::string& path, size_t maxBytes) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return std::string();
+  }
+  std::string data(maxBytes, '\0');
+  input.read(&data[0], static_cast<std::streamsize>(maxBytes));
+  data.resize(static_cast<size_t>(input.gcount()));
+  return data;
 }
 
 std::string readTail(const std::string& path, size_t maxBytes) {
@@ -704,6 +732,7 @@ JSObject statusLocked(const std::shared_ptr<ProxySession>& session) {
   result["error"] = session->error;
   result["log"] = combinedLogTailLocked(session);
   result["audioTracks"] = session->audioTracksJson;
+  result["sourceDurationSec"] = session->sourceDurationSec;
   result["selfTest"] = readSelfTest();
   result["playbackGeneration"] = static_cast<double>(session->playbackGeneration);
   result["generationInFlight"] = static_cast<double>(session->generationInFlight);
@@ -1007,8 +1036,10 @@ void monitorProcess(const std::shared_ptr<ProxySession>& session,
   } while (result < 0 && errno == EINTR);
 
   const int exitCode = result > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-  const std::vector<AudioTrackMetadata> tracks =
-      parseAudioTracks(readTail(logPath, LOG_TAIL_BYTES));
+  const std::string logTail = readTail(logPath, LOG_TAIL_BYTES);
+  const std::vector<AudioTrackMetadata> tracks = parseAudioTracks(logTail);
+  // ffmpeg prints the input duration near the top, before the stream list.
+  const double parsedDurationSec = parseSourceDuration(readHead(logPath, 16 * 1024));
 
   {
     std::lock_guard<std::mutex> lock(session->mutex);
@@ -1022,6 +1053,10 @@ void monitorProcess(const std::shared_ptr<ProxySession>& session,
     // beginSegment overwrites it after joining this monitor.
     const int inFlight = session->generationInFlight;
     session->audioTracksJson = audioTracksToJson(tracks);
+    // A rebuild at a later position still reports the same source duration.
+    if (parsedDurationSec > 0) {
+      session->sourceDurationSec = parsedDurationSec;
+    }
 
     if (session->stopping || session->segmentCancelled || inFlight != generation) {
       // Superseded by a newer preparePlayback or stopped: never fatal.

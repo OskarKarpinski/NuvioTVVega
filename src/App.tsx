@@ -1,7 +1,7 @@
 import {WebView} from '@amazon-devices/webview';
 import * as React from 'react';
 import {useCallback, useRef, useState} from 'react';
-import {BackHandler, Dimensions, StyleSheet, View} from 'react-native';
+import {BackHandler, Dimensions, Pressable, StyleSheet, Text, View} from 'react-native';
 import {
   useHideSplashScreenCallback,
   usePreventHideSplashScreen,
@@ -118,6 +118,7 @@ export const App = () => {
   const [playbackKey, setPlaybackKey] = useState<number>(0);
   const [showCaptions, setShowCaptions] = useState<boolean>(true);
   const [autoplay, setAutoplay] = useState<boolean>(true);
+  const [webviewFailed, setWebviewFailed] = useState<string | null>(null);
 
   // There is exactly one proxy session per source. Each ffmpeg run fetches one
   // bounded segment from the network into a complete local MKV. <Video> only
@@ -148,7 +149,6 @@ export const App = () => {
   const mountedRef = useRef<boolean>(true);
   const prerollRetryRef = useRef<boolean>(false);
   const nativeErrorCountRef = useRef<number>(0);
-  const lastMountAtRef = useRef<number>(0);
   const isSwitchingRef = useRef<boolean>(false);
 
   const sourceUrlRef = useRef<string>('');
@@ -158,6 +158,9 @@ export const App = () => {
   // ffmpeg resets timestamps to zero for every rebuilt playback file, so all
   // times reported to the web UI are offset by the requested source position.
   const sourceBaseTimeRef = useRef<number>(0);
+  // The bounded local segment is shorter than the movie. ffmpeg reports the
+  // real input duration so the seek bar and progress tracking stay correct.
+  const sourceDurationSecRef = useRef<number>(0);
   const pendingSourceRef = useRef<{
     url: string;
     headers: Record<string, string> | null;
@@ -443,6 +446,9 @@ export const App = () => {
   }, []);
 
   const reportedDuration = useCallback(() => {
+    if (sourceDurationSecRef.current > 0) {
+      return sourceDurationSecRef.current;
+    }
     const value = Number(videoRef.current?.duration ?? 0);
     if (!Number.isFinite(value) || value <= 0) {
       return 0;
@@ -462,6 +468,10 @@ export const App = () => {
       try {
         const status = NuvioMediaProxy.proxyStatus(sessionId);
         readAudioMetadata(status?.audioTracks);
+        const durationSec = Number(status?.sourceDurationSec ?? 0);
+        if (Number.isFinite(durationSec) && durationSec > 0) {
+          sourceDurationSecRef.current = durationSec;
+        }
         if (status?.log) {
           proxyLogTailRef.current = status.log.slice(-MAX_PROXY_LOG_CHARS);
         }
@@ -723,7 +733,6 @@ export const App = () => {
     (localUrl: string) => {
       hasPlayedOrCanPlayRef.current = false;
       audioSignatureRef.current = '';
-      lastMountAtRef.current = Date.now();
       isSwitchingRef.current = false;
       setPlaybackKey((prev) => prev + 1);
       setVideoUrl(localUrl);
@@ -1130,16 +1139,13 @@ export const App = () => {
       captureProxyLog();
 
       // One decoder error is a transient reconfiguration and must never show
-      // an error screen. A second error without a successful playback in
-      // between means the file really cannot be rendered.
+      // an error screen. Rebuild once from the current position; a second
+      // error without a successful playback in between means the file really
+      // cannot be rendered.
       if (nativeErrorCountRef.current === 0) {
         nativeErrorCountRef.current = 1;
-        if (
-          isSwitchingRef.current ||
-          Date.now() - lastMountAtRef.current < 2000
-        ) {
-          restartPlaybackAtRef.current(reportedTime(), {});
-        }
+        pushNativeLog('native_error_retry', `time=${reportedTime().toFixed(2)}`);
+        restartPlaybackAtRef.current(reportedTime(), {});
         return;
       }
       forwardNativeError('native-media-error', msg, code, {
@@ -1227,6 +1233,7 @@ export const App = () => {
       sourceUrlRef.current = url;
       sourceHeadersRef.current = headers;
       sourceBaseTimeRef.current = 0;
+      sourceDurationSecRef.current = 0;
       selectedAudioTrackRef.current = -1;
       audioTrackCountRef.current = 0;
       pendingSourceRef.current = {
@@ -1453,6 +1460,7 @@ export const App = () => {
             sourceUrlRef.current = '';
             sourceHeadersRef.current = null;
             sourceBaseTimeRef.current = 0;
+            sourceDurationSecRef.current = 0;
             break;
           default:
             break;
@@ -1493,6 +1501,17 @@ export const App = () => {
       prepareSource();
     }
   }, [sourcePendingToken, prepareSource]);
+
+  React.useEffect(() => {
+    if (!webviewFailed) {
+      return;
+    }
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      BackHandler.exitApp();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [webviewFailed]);
 
   React.useEffect(() => {
     return () => {
@@ -1643,6 +1662,7 @@ export const App = () => {
         onMessage={handleMessage}
         onLoad={(_event: WebViewNavigationEvent) => {
           console.info('Page loading completed...');
+          setWebviewFailed(null);
           try {
             webRef.current?.injectJavaScript(
               'try { window.__NUVIO_VEGA_DRAIN_EVENTS__ && window.__NUVIO_VEGA_DRAIN_EVENTS__(); } catch (_) {}; true;',
@@ -1664,7 +1684,7 @@ export const App = () => {
             return;
           }
           hideSplashScreenCallback();
-          forwardNativeError('webview-load-error', message, code || 4, {url});
+          setWebviewFailed(message);
         }}
         onHttpError={({
           nativeEvent: {url, statusCode: code, description, isMainFrame},
@@ -1675,10 +1695,7 @@ export const App = () => {
             return;
           }
           hideSplashScreenCallback();
-          forwardNativeError('webview-http-error', message, code || 4, {
-            url,
-            isMainFrame,
-          });
+          setWebviewFailed(message);
         }}
         onSslError={(
           {code, url, description}: SslErrorData,
@@ -1692,9 +1709,36 @@ export const App = () => {
             return;
           }
           hideSplashScreenCallback();
-          forwardNativeError('webview-ssl-error', message, 4, {url});
+          setWebviewFailed(message);
         }}
       />
+      {webviewFailed ? (
+        <View style={styles.webviewError}>
+          <Text style={styles.webviewErrorTitle}>Nuvio could not start</Text>
+          <Text style={styles.webviewErrorMessage}>{webviewFailed}</Text>
+          <Pressable
+            focusable
+            hasTVPreferredFocus
+            style={styles.webviewErrorButton}
+            onPress={() => {
+              setWebviewFailed(null);
+              try {
+                webRef.current?.reload?.();
+              } catch (_) {
+                // Reload may fail if the WebView is already gone; the user can
+                // still exit with the button below.
+              }
+            }}>
+            <Text style={styles.webviewErrorButtonText}>Try again</Text>
+          </Pressable>
+          <Pressable
+            focusable
+            style={styles.webviewErrorButton}
+            onPress={() => BackHandler.exitApp()}>
+            <Text style={styles.webviewErrorButtonText}>Exit</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 };
@@ -1708,4 +1752,24 @@ const styles = StyleSheet.create({
     zIndex: 0,
   },
   webview: {flex: 1, backgroundColor: 'transparent', zIndex: 1},
+  webviewError: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 10,
+    backgroundColor: '#000000',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 80,
+    gap: 20,
+  },
+  webviewErrorTitle: {color: '#ffffff', fontSize: 32, fontWeight: '700'},
+  webviewErrorMessage: {color: '#c7c7c7', fontSize: 18, textAlign: 'center'},
+  webviewErrorButton: {
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    paddingHorizontal: 28,
+    paddingVertical: 12,
+    minWidth: 220,
+    alignItems: 'center',
+  },
+  webviewErrorButtonText: {color: '#000000', fontSize: 18, fontWeight: '600'},
 });

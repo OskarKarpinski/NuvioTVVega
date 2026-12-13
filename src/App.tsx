@@ -77,7 +77,6 @@ const SUPERSEDED = 'Segment build superseded';
 // Start building the following bounded segment early enough that the native
 // remount at the boundary costs only a few frames. The native side caps each
 // segment at 160 MiB, regardless of how many minutes that represents.
-const PREPARE_NEXT_AHEAD_SEC = 60;
 
 type AudioTrackMetadata = {
   index: number;
@@ -158,6 +157,10 @@ export const App = () => {
   const prerollRetryRef = useRef<boolean>(false);
   const nativeErrorCountRef = useRef<number>(0);
   const isSwitchingRef = useRef<boolean>(false);
+  const directModeRef = useRef<boolean>(true);
+  const directUrlRef = useRef<string>('');
+  const directHeadersRef = useRef<Record<string, string> | null>(null);
+  const audioFallbackTriedRef = useRef<boolean>(false);
 
   const sourceUrlRef = useRef<string>('');
   const sourceHeadersRef = useRef<Record<string, string> | null>(null);
@@ -174,6 +177,7 @@ export const App = () => {
     url: string;
     headers: Record<string, string> | null;
     generation: number;
+    startTimeSec?: number;
   } | null>(null);
   const sourceGenerationRef = useRef<number>(0);
   const prerollWatchdogRef = useRef<any>(null);
@@ -812,7 +816,7 @@ export const App = () => {
       options: RebuildOptions,
     ) => {
       const sourceGeneration = sourceGenerationRef.current;
-      await buildSegment(sessionId, timeSec, generation, options);
+      const status = await buildSegment(sessionId, timeSec, generation, options);
       if (
         !mountedRef.current ||
         sessionId !== proxySessionRef.current ||
@@ -831,7 +835,9 @@ export const App = () => {
       if (options.notifySeeked) {
         pendingSeekSecRef.current = Math.max(0, timeSec);
       }
-      mountPlaybackFile(localUrl);
+      const nextUrl = String(status?.localUrl || localUrl || '');
+      localUrlRef.current = nextUrl;
+      mountPlaybackFile(nextUrl);
       pushNativeLog(
         'playback_rebuilt',
         `time=${timeSec.toFixed(2)} generation=${generation} audio=${
@@ -841,86 +847,6 @@ export const App = () => {
     },
     [buildSegment, mountPlaybackFile, pushNativeLog],
   );
-
-  /**
-   * Prepares the segment that continues the current one. It is built into the
-   * same cachePath, so the native rename unlinks the old inode while the old
-   * player is still reading it; we only remount after the real `ended` event.
-   */
-  const prepareNextSegment = useCallback(
-    async (startSec: number) => {
-      const sessionId = proxySessionRef.current;
-      if (!sessionId || nextPrepInFlightRef.current) {
-        return;
-      }
-      const sourceGeneration = sourceGenerationRef.current;
-      const localUrl = localUrlRef.current || videoUrl;
-      nextPrepInFlightRef.current = true;
-      const generation = nextGeneration();
-      latestGenerationRef.current = generation;
-      pushNativeLog(
-        'next_segment_prep',
-        `start=${startSec.toFixed(2)} generation=${generation}`,
-      );
-      const isCurrent = () =>
-        mountedRef.current &&
-        sourceGeneration === sourceGenerationRef.current &&
-        sessionId === proxySessionRef.current &&
-        generation === latestGenerationRef.current;
-      try {
-        await buildSegment(sessionId, startSec, generation, {});
-        if (!isCurrent()) {
-          return;
-        }
-        preparedNextRef.current = {localUrl, generation, startSec};
-        pushNativeLog('next_segment_ready', `start=${startSec.toFixed(2)}`);
-      } catch (err: any) {
-        if (!isCurrent()) {
-          return;
-        }
-        if (err?.message === END_OF_STREAM_ERROR) {
-          preparedNextRef.current = null;
-          endOfStreamRef.current = true;
-          pushNativeLog('next_segment_eof', `start=${startSec.toFixed(2)}`);
-        } else {
-          pushNativeLog(
-            'next_segment_failed',
-            err?.message || String(err || 'segment build failed'),
-          );
-        }
-      } finally {
-        if (generation === latestGenerationRef.current) {
-          nextPrepInFlightRef.current = false;
-        }
-      }
-    },
-    [buildSegment, nextGeneration, pushNativeLog, videoUrl],
-  );
-
-  const maybePrepareNext = useCallback(() => {
-    if (
-      endOfStreamRef.current ||
-      preparedNextRef.current ||
-      nextPrepInFlightRef.current ||
-      isSwitchingRef.current
-    ) {
-      return;
-    }
-    const duration = Number(videoRef.current?.duration ?? 0);
-    const current = Number(videoRef.current?.currentTime ?? 0);
-    if (
-      !Number.isFinite(duration) ||
-      !Number.isFinite(current) ||
-      duration <= 0 ||
-      duration - current > PREPARE_NEXT_AHEAD_SEC
-    ) {
-      return;
-    }
-    const startSec = sourceBaseTimeRef.current + duration;
-    if (startSec > 0) {
-      prepareNextSegment(startSec);
-    }
-  }, [prepareNextSegment]);
 
   const applyProxySource = useCallback(
     async (
@@ -1060,92 +986,27 @@ export const App = () => {
    * stopped. Only a clean EOF at that point is reported as the real end.
    */
   const handleNativeEnded = useCallback(async () => {
-    if (
-      !mountedRef.current ||
-      isSwitchingRef.current ||
-      !hasPlayedOrCanPlayRef.current
-    ) {
+    if (!mountedRef.current || isSwitchingRef.current) {
       return;
     }
-    const timeSec = reportedTime();
-    const durationSec = reportedDuration();
-    if (durationSec > 0 && timeSec < durationSec - 1) {
-      pushNativeLog(
-        'ended_ignored',
-        `time=${timeSec.toFixed(2)} duration=${durationSec.toFixed(2)}`,
-      );
-      return;
-    }
-    const next = preparedNextRef.current;
-    if (next) {
-      preparedNextRef.current = null;
-      pushNativeLog(
-        'segment_boundary',
-        `start=${next.startSec.toFixed(2)} generation=${next.generation}`,
-      );
-      sourceBaseTimeRef.current = next.startSec;
-      segmentEndSecRef.current = 0;
-      mountPlaybackFile(next.localUrl);
-      return;
-    }
-    if (endOfStreamRef.current) {
-      pushNativeLog('ended');
-      sendEventToWeb({name: 'ended'});
-      return;
-    }
-    const sessionId = proxySessionRef.current;
-    const startSec = durationSec > 0 ? durationSec : timeSec;
-    if (!sessionId || startSec <= 0) {
-      pushNativeLog('ended');
-      sendEventToWeb({name: 'ended'});
-      return;
-    }
-    const generation = nextGeneration();
-    const sourceGeneration = sourceGenerationRef.current;
-    latestGenerationRef.current = generation;
-    isSwitchingRef.current = true;
-    clearPrerollWatchdog();
-    pushNativeLog('segment_on_demand', `start=${startSec.toFixed(2)}`);
-    try {
-      await rebuildPlayback(
-        sessionId,
-        localUrlRef.current || videoUrl,
-        startSec,
-        generation,
-        {},
-      );
-    } catch (err: any) {
-      const reason = err?.message || String(err || 'segment build failed');
-      if (
-        reason === WAIT_CANCELLED ||
-        reason === SUPERSEDED ||
-        !mountedRef.current ||
-        sourceGeneration !== sourceGenerationRef.current ||
-        generation !== latestGenerationRef.current
-      ) {
-        // A seek/open/close superseded this rebuild. A new source must never
-        // receive the previous source's terminal `ended` event.
-        return;
-      }
-      isSwitchingRef.current = false;
-      pushNativeLog('segment_on_demand_failed', reason);
-      // The mounted file has already reached EOS, so staying silent would
-      // leave the UI stuck on a finished player. EOF and an unreachable
-      // source both end this playback session; neither shows an error screen.
-      pushNativeLog('ended');
-      sendEventToWeb({name: 'ended'});
-    }
-  }, [
-    clearPrerollWatchdog,
-    mountPlaybackFile,
-    nextGeneration,
-    pushNativeLog,
-    rebuildPlayback,
-    reportedDuration,
-    reportedTime,
-    sendEventToWeb,
-    videoUrl,
-  ]);
+    pushNativeLog('ended');
+    sendEventToWeb({name: 'ended'});
+  }, [pushNativeLog, sendEventToWeb]);
+
+  const startAudioFallback = useCallback(
+    (url: string, headers: Record<string, string> | null, startTimeSec: number) => {
+      directModeRef.current = false;
+      audioFallbackTriedRef.current = true;
+      sourceGenerationRef.current += 1;
+      const generation = sourceGenerationRef.current;
+      stopProxyPlayback();
+      pendingSourceRef.current = {url, headers, generation, startTimeSec};
+      pushNativeLog('audio_fallback', `time=${startTimeSec.toFixed(2)}`);
+      setVideoUrl('');
+      setSourcePendingToken((prev) => prev + 1);
+    },
+    [pushNativeLog, stopProxyPlayback],
+  );
 
   const handleNativeMediaError = useCallback(
     (err: any) => {
@@ -1164,15 +1025,26 @@ export const App = () => {
       pushNativeLog('native_media_error', msg);
       captureProxyLog();
 
-      // One decoder error is a transient reconfiguration and must never show
-      // an error screen. Rebuild once from the current position; a second
-      // error without a successful playback in between means the file really
-      // cannot be rendered.
-      if (nativeErrorCountRef.current === 0) {
-        nativeErrorCountRef.current = 1;
-        pushNativeLog('native_error_retry', `time=${reportedTime().toFixed(2)}`);
-        restartPlaybackAtRef.current(reportedTime(), {});
-        return;
+      if (directModeRef.current && !audioFallbackTriedRef.current) {
+        const startAt = Math.max(0, reportedTime());
+        const url = directUrlRef.current;
+        const headers = directHeadersRef.current;
+        if (url) {
+          startAudioFallback(url, headers, startAt);
+          return;
+        }
+      }
+      const liveSession = proxySessionRef.current;
+      if (liveSession) {
+        const liveStatus = NuvioMediaProxy.proxyStatus(liveSession);
+        if (String(liveStatus?.error || '') === 'UNSUPPORTED_VIDEO') {
+          forwardNativeError('unsupported-video', 'UNSUPPORTED_VIDEO', code, {
+            sourceError: rawMessage,
+            unsupportedVideoCodec: liveStatus?.playbackDiagnostic || '',
+            proxyLog: proxyLogTailRef.current,
+          });
+          return;
+        }
       }
       forwardNativeError('native-media-error', msg, code, {
         sourceError: rawMessage,
@@ -1180,7 +1052,7 @@ export const App = () => {
         proxyLog: proxyLogTailRef.current,
       });
     },
-    [captureProxyLog, forwardNativeError, pushNativeLog, reportedTime],
+    [captureProxyLog, forwardNativeError, pushNativeLog, reportedTime, startAudioFallback],
   );
 
   const prepareSource = useCallback(async () => {
@@ -1189,13 +1061,13 @@ export const App = () => {
       return;
     }
     pendingSourceRef.current = null;
-    const {url, headers, generation} = pending;
+    const {url, headers, generation, startTimeSec = 0} = pending;
     if (generation !== sourceGenerationRef.current || !mountedRef.current) {
       return;
     }
     try {
       pushNativeLog('source_probe', 'building first bounded segment');
-      await applyProxySource(url, headers, 0, generation);
+      await applyProxySource(url, headers, startTimeSec, generation);
     } catch (err: any) {
       const message =
         err?.message || String(err || 'local media preparation failed');
@@ -1269,15 +1141,14 @@ export const App = () => {
       selectedAudioTrackRef.current = -1;
       selectedTextTrackRef.current = -1;
       audioTrackCountRef.current = 0;
-      pendingSourceRef.current = {
-        url,
-        headers,
-        generation: sourceGenerationRef.current,
-      };
-      pushNativeLog('open', `hasHeaders=${Boolean(headers)}`);
+      directModeRef.current = true;
+      directUrlRef.current = url;
+      directHeadersRef.current = headers;
+      audioFallbackTriedRef.current = false;
+      pendingSourceRef.current = null;
+      pushNativeLog('open', `direct hasHeaders=${Boolean(headers)}`);
       setPlaybackKey((prev) => prev + 1);
-      setVideoUrl('');
-      setSourcePendingToken((prev) => prev + 1);
+      setVideoUrl(url);
     },
     [cancelAllWaiters, clearPrerollWatchdog, pushNativeLog, stopProxyPlayback],
   );
@@ -1350,23 +1221,47 @@ export const App = () => {
           case 'seek': {
             if (
               typeof payload.positionMs !== 'number' ||
-              !Number.isFinite(payload.positionMs) ||
-              !proxySessionRef.current
+              !Number.isFinite(payload.positionMs)
             ) {
               break;
             }
             const targetSec = Math.max(0, payload.positionMs / 1000);
             pushNativeLog('seek', `time=${targetSec.toFixed(2)}`);
+            if (directModeRef.current) {
+              try {
+                if (videoRef.current) {
+                  videoRef.current.currentTime = targetSec;
+                }
+              } catch (seekError: any) {
+                logControlFailure('direct seek', seekError);
+              }
+              break;
+            }
+            if (!proxySessionRef.current) break;
             restartPlaybackAt(targetSec, {notifySeeked: true});
             break;
           }
           case 'selectAudioTrack': {
             const index = Number(payload.index);
-            if (
-              !Number.isFinite(index) ||
-              index < 0 ||
-              !proxySessionRef.current
-            ) {
+            if (!Number.isFinite(index) || index < 0) {
+              break;
+            }
+            if (directModeRef.current) {
+              try {
+                const list = videoRef.current?.audioTracks;
+                if (list && index < list.length) {
+                  for (let i = 0; i < list.length; i++) {
+                    if (list[i]) list[i].enabled = i === index;
+                  }
+                  selectedAudioTrackRef.current = index;
+                  sendAudioTracks();
+                }
+              } catch (audioError: any) {
+                logControlFailure('direct audio', audioError);
+              }
+              break;
+            }
+            if (!proxySessionRef.current) {
               break;
             }
             const trackCount =
@@ -1498,6 +1393,10 @@ export const App = () => {
             sourceHeadersRef.current = null;
             sourceBaseTimeRef.current = 0;
             sourceDurationSecRef.current = 0;
+            directModeRef.current = true;
+            directUrlRef.current = '';
+            directHeadersRef.current = null;
+            audioFallbackTriedRef.current = false;
             selectedTextTrackRef.current = -1;
             setNativeVideoRect({
               x: 0,
@@ -1541,6 +1440,7 @@ export const App = () => {
       pushNativeLog,
       reportedTime,
       restartPlaybackAt,
+      sendAudioTracks,
       sendEventToWeb,
       stopProxyPlayback,
     ],
@@ -1614,8 +1514,26 @@ export const App = () => {
             onComponentDidMount={() => {
               pushNativeLog(
                 'mount',
-                `seek=${pendingSeekSecRef.current ?? '-'}`,
+                `direct=${directModeRef.current} seek=${pendingSeekSecRef.current ?? '-'}`,
               );
+              if (directModeRef.current) {
+                const directUrl = directUrlRef.current;
+                if (directUrl) {
+                  try {
+                    const video = videoRef.current;
+                    video?.setSrcWithCustomHeaders?.(
+                      directUrl,
+                      directHeadersRef.current || {},
+                    );
+                    video?.load?.();
+                    video?.play?.()?.catch?.((playError: any) =>
+                      logControlFailure('direct play', playError),
+                    );
+                  } catch (directError: any) {
+                    logControlFailure('direct open', directError);
+                  }
+                }
+              }
               if (pendingSeekSecRef.current !== null) {
                 const seekTarget = pendingSeekSecRef.current;
                 pendingSeekSecRef.current = null;
@@ -1711,7 +1629,6 @@ export const App = () => {
                 currentTime: reportedTime(),
                 duration: reportedDuration(),
               });
-              maybePrepareNext();
             }}
             onEnded={handleNativeEnded}
             onError={handleNativeMediaError}

@@ -9,6 +9,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <atomic>
+#include <sys/time.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -21,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -52,7 +57,8 @@ constexpr const char* SELF_TEST_PATH = "/tmp/nuvio-selftest.log";
  * margin keeps the actual file below the 192 MiB device budget even when one
  * Matroska cluster overshoots the requested value.
  */
-constexpr long long MAX_SEGMENT_BYTES = 160LL * 1024 * 1024;
+constexpr long long MAX_SEGMENT_BYTES = 96LL * 1024 * 1024;
+constexpr long long MIN_FREE_TMP_BYTES = MAX_SEGMENT_BYTES + 96LL * 1024 * 1024;
 /** A playback file smaller than this is not safe to hand to the native demuxer. */
 constexpr long long MIN_PLAYBACK_BYTES = 32LL * 1024;
 constexpr long long LOG_TAIL_BYTES = 8 * 1024;
@@ -993,6 +999,19 @@ bool beginSegment(const std::shared_ptr<ProxySession>& session,
     session->error.clear();
   }
 
+  struct statvfs tmpStats {};
+  if (statvfs("/tmp", &tmpStats) == 0) {
+    const long long freeBytes =
+        static_cast<long long>(tmpStats.f_bavail) * static_cast<long long>(tmpStats.f_frsize);
+    if (freeBytes < MIN_FREE_TMP_BYTES) {
+      std::lock_guard<std::mutex> lock(session->mutex);
+      session->error = "TEMP_SPACE";
+      session->playbackDiagnostic = "TEMP_SPACE";
+      session->generationInFlight = -1;
+      session->segmentDone = true;
+      return false;
+    }
+  }
   const std::vector<std::string> argv = buildSegmentCommand(
       session->url, session->headers, startTimeSec,
       audioTrackIndex, audioTrackCount, tmpPath);
@@ -1181,6 +1200,458 @@ void cleanupStaleProxyFiles() {
   closedir(dir);
 }
 
+
+// ---------------------------------------------------------------------------
+// Live audio-remux proxy.
+//
+// The native player receives a localhost HTTP stream. FFmpeg copies the video
+// bitstream and converts only audio to AAC into a FIFO. A FIFO has no data
+// blocks on disk, so a two-hour movie uses no cache and cannot hit ENOSPC.
+// Video codecs outside the platform whitelist are rejected before playback.
+// ---------------------------------------------------------------------------
+
+struct LiveSession {
+  std::string id;
+  std::string url;
+  std::string headers;
+  std::string token;
+  std::string fifoPath;
+  std::string localUrl;
+  std::string audioTracksJson = "[]";
+  std::string error;
+  std::string diagnostic;
+  std::string logTail;
+  double durationSec = 0;
+  int generation = 1;
+  int audioTrackIndex = -1;
+  int audioTrackCount = 0;
+  pid_t pid = -1;
+  int serverFd = -1;
+  int clientFd = -1;
+  int port = 0;
+  std::atomic<bool> stopping{false};
+  std::thread acceptThread;
+  std::thread logThread;
+  std::mutex mutex;
+};
+
+std::mutex gLiveMutex;
+std::map<std::string, std::shared_ptr<LiveSession>> gLiveSessions;
+
+std::shared_ptr<LiveSession> findLiveSession(const std::string& id) {
+  std::lock_guard<std::mutex> lock(gLiveMutex);
+  const auto it = gLiveSessions.find(id);
+  return it == gLiveSessions.end() ? nullptr : it->second;
+}
+
+void appendLiveLog(const std::shared_ptr<LiveSession>& session, const std::string& text) {
+  if (text.empty()) return;
+  std::lock_guard<std::mutex> lock(session->mutex);
+  session->logTail += text;
+  if (session->logTail.size() > 16000) {
+    session->logTail.erase(0, session->logTail.size() - 16000);
+  }
+}
+
+void setLiveError(const std::shared_ptr<LiveSession>& session,
+                  const std::string& error,
+                  const std::string& diagnostic = "") {
+  {
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->error = error;
+    session->diagnostic = diagnostic.empty() ? error : diagnostic;
+  }
+  session->stopping = true;
+  if (session->pid > 0) {
+    kill(session->pid, SIGTERM);
+  }
+  if (session->clientFd >= 0) {
+    shutdown(session->clientFd, SHUT_RDWR);
+  }
+}
+
+bool isSupportedVideoCodec(const std::string& codec) {
+  const std::string value = toLowerCopy(codec);
+  return value == "h264" || value == "hevc" || value == "h265" ||
+         value == "vp8" || value == "vp9" || value == "av1" ||
+         value == "mpeg2video";
+}
+
+std::string videoCodecFromLine(const std::string& line) {
+  const size_t marker = line.find("Video: ");
+  if (marker == std::string::npos) return "";
+  std::string codec = line.substr(marker + 7);
+  const size_t comma = codec.find(',');
+  if (comma != std::string::npos) codec = codec.substr(0, comma);
+  codec = trim(codec);
+  const size_t space = codec.find(' ');
+  if (space != std::string::npos) codec = codec.substr(0, space);
+  const size_t paren = codec.find('(');
+  if (paren != std::string::npos) codec = codec.substr(0, paren);
+  return trim(codec);
+}
+
+double parseLiveDuration(const std::string& line) {
+  const size_t marker = line.find("Duration: ");
+  if (marker == std::string::npos) return 0;
+  int hours = 0, minutes = 0;
+  double seconds = 0;
+  if (std::sscanf(line.c_str() + marker + 10, "%d:%d:%lf", &hours, &minutes, &seconds) != 3) {
+    return 0;
+  }
+  return hours * 3600.0 + minutes * 60.0 + seconds;
+}
+
+void liveLogLoop(const std::shared_ptr<LiveSession>& session, int readFd) {
+  std::string pending;
+  char buffer[4096];
+  while (!session->stopping) {
+    const ssize_t count = read(readFd, buffer, sizeof(buffer));
+    if (count <= 0) break;
+    pending.append(buffer, static_cast<size_t>(count));
+    size_t newline = 0;
+    while ((newline = pending.find('\n')) != std::string::npos) {
+      const std::string line = pending.substr(0, newline);
+      pending.erase(0, newline + 1);
+      appendLiveLog(session, line + "\n");
+      const double duration = parseLiveDuration(line);
+      if (duration > 0) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->durationSec = duration;
+      }
+      const std::string codec = videoCodecFromLine(line);
+      if (!codec.empty() && !isSupportedVideoCodec(codec)) {
+        setLiveError(session, "UNSUPPORTED_VIDEO", codec);
+      }
+      if (line.find("Stream #") != std::string::npos && line.find(": Audio:") != std::string::npos) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->audioTracksJson = "[]";
+      }
+    }
+  }
+  close(readFd);
+  if (session->pid > 0) {
+    int status = 0;
+    while (waitpid(session->pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    session->pid = -1;
+    if (!session->stopping) {
+      const int exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+      if (exitCode != 0) {
+        setLiveError(session, "FFMPEG_FAILED",
+                     "ffmpeg exited with code " + std::to_string(exitCode));
+      }
+    }
+  }
+}
+
+bool sendAll(int fd, const char* data, size_t length) {
+  size_t sent = 0;
+  while (sent < length) {
+    const ssize_t count = send(fd, data + sent, length - sent, MSG_NOSIGNAL);
+    if (count <= 0) return false;
+    sent += static_cast<size_t>(count);
+  }
+  return true;
+}
+
+void liveAcceptLoop(const std::shared_ptr<LiveSession>& session) {
+  while (!session->stopping) {
+    sockaddr_in clientAddress{};
+    socklen_t clientLength = sizeof(clientAddress);
+    const int fd = accept(session->serverFd, reinterpret_cast<sockaddr*>(&clientAddress), &clientLength);
+    if (fd < 0) {
+      if (session->stopping) break;
+      continue;
+    }
+    timeval timeout{15, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    char request[8192] = {0};
+    const ssize_t requestBytes = recv(fd, request, sizeof(request) - 1, 0);
+    if (requestBytes <= 0) {
+      close(fd);
+      continue;
+    }
+    const std::string requestText(request, static_cast<size_t>(requestBytes));
+    const bool headRequest = requestText.rfind("HEAD ", 0) == 0;
+    if (requestText.find("/live/" + session->token) == std::string::npos) {
+      const char* notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+      sendAll(fd, notFound, strlen(notFound));
+      close(fd);
+      continue;
+    }
+    if (headRequest) {
+      const char* headers =
+          "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\n"
+          "Accept-Ranges: none\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+      sendAll(fd, headers, strlen(headers));
+      close(fd);
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lock(session->mutex);
+      if (session->clientFd >= 0) {
+        shutdown(session->clientFd, SHUT_RDWR);
+        close(session->clientFd);
+      }
+      session->clientFd = fd;
+    }
+    const char* headers =
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\n"
+        "Accept-Ranges: none\r\nConnection: close\r\n"
+        "Access-Control-Allow-Origin: *\r\n\r\n";
+    if (!sendAll(fd, headers, strlen(headers))) {
+      close(fd);
+      std::lock_guard<std::mutex> lock(session->mutex);
+      if (session->clientFd == fd) session->clientFd = -1;
+      continue;
+    }
+    const int fifo = open(session->fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fifo < 0) {
+      close(fd);
+      std::lock_guard<std::mutex> lock(session->mutex);
+      if (session->clientFd == fd) session->clientFd = -1;
+      continue;
+    }
+    char data[65536];
+    while (!session->stopping) {
+      const ssize_t count = read(fifo, data, sizeof(data));
+      if (count > 0) {
+        if (!sendAll(fd, data, static_cast<size_t>(count))) break;
+      } else if (count == 0) {
+        usleep(10000);
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        break;
+      } else {
+        usleep(10000);
+      }
+    }
+    close(fifo);
+    close(fd);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (session->clientFd == fd) session->clientFd = -1;
+  }
+}
+
+int createLiveServerSocket(int* portOut) {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  int reuse = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = 0;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+      listen(fd, 4) != 0) {
+    close(fd);
+    return -1;
+  }
+  socklen_t length = sizeof(address);
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+    close(fd);
+    return -1;
+  }
+  *portOut = ntohs(address.sin_port);
+  return fd;
+}
+
+pid_t launchLiveFfmpeg(const std::shared_ptr<LiveSession>& session, double startSec,
+                       int audioTrackIndex, int* stderrReadFd) {
+  int pipeFds[2];
+  if (pipe(pipeFds) != 0) return -1;
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(pipeFds[0]);
+    close(pipeFds[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    dup2(pipeFds[1], STDERR_FILENO);
+    close(pipeFds[0]);
+    close(pipeFds[1]);
+    const int devNull = open("/dev/null", O_WRONLY);
+    if (devNull >= 0) {
+      dup2(devNull, STDOUT_FILENO);
+      close(devNull);
+    }
+    std::vector<std::string> argv;
+    argv.push_back(bundledPath(FFMPEG_BINARY));
+    argv.push_back("-hide_banner");
+    argv.push_back("-loglevel");
+    argv.push_back("info");
+    argv.push_back("-nostats");
+    argv.push_back("-nostdin");
+    argv.push_back("-y");
+    if (!session->headers.empty()) {
+      argv.push_back("-headers");
+      argv.push_back(session->headers);
+    }
+    if (startSec > 0.05) {
+      std::ostringstream start;
+      start << std::fixed << startSec;
+      argv.push_back("-ss");
+      argv.push_back(start.str());
+    }
+    argv.push_back("-i");
+    argv.push_back(session->url);
+    argv.push_back("-map");
+    argv.push_back("0:v:0?");
+    argv.push_back("-map");
+    argv.push_back(audioTrackIndex >= 0 ? "0:a:" + std::to_string(audioTrackIndex) + "?" : "0:a:0?");
+    argv.push_back("-c:v");
+    argv.push_back("copy");
+    argv.push_back("-c:a");
+    argv.push_back("aac");
+    argv.push_back("-b:a");
+    argv.push_back("192k");
+    argv.push_back("-ac");
+    argv.push_back("2");
+    argv.push_back("-sn");
+    argv.push_back("-f");
+    argv.push_back("mpegts");
+    argv.push_back(session->fifoPath);
+    std::vector<char*> raw;
+    for (auto& value : argv) raw.push_back(const_cast<char*>(value.c_str()));
+    raw.push_back(nullptr);
+    execv(raw[0], raw.data());
+    _exit(127);
+  }
+  close(pipeFds[1]);
+  *stderrReadFd = pipeFds[0];
+  return pid;
+}
+
+JSObject liveStatusObject(const std::shared_ptr<LiveSession>& session) {
+  JSObject result;
+  std::lock_guard<std::mutex> lock(session->mutex);
+  const std::string state = session->error.empty() ? "ready" : "error";
+  result["localUrl"] = session->localUrl;
+  result["cachePath"] = std::string("");
+  result["logPath"] = std::string("");
+  result["state"] = state;
+  result["phase"] = state;
+  result["bytesWritten"] = 0.0;
+  result["exitCode"] = 0.0;
+  result["error"] = session->error;
+  result["log"] = session->logTail;
+  result["audioTracks"] = session->audioTracksJson;
+  result["sourceDurationSec"] = session->durationSec;
+  result["playbackGeneration"] = static_cast<double>(session->generation);
+  result["generationInFlight"] = static_cast<double>(session->generation);
+  result["segmentDone"] = 1.0;
+  result["endOfStream"] = 0.0;
+  result["playbackDiagnostic"] = session->diagnostic;
+  return result;
+}
+
+JSObject startLiveSession(const std::string& id, const std::string& url,
+                          const std::string& headers, double startSec,
+                          int audioTrackIndex, int audioTrackCount, int generation) {
+  auto session = std::make_shared<LiveSession>();
+  session->id = id;
+  session->url = url;
+  session->headers = headers;
+  session->generation = generation;
+  session->audioTrackIndex = audioTrackIndex;
+  session->audioTrackCount = audioTrackCount;
+  session->token = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  session->port = 0;
+  session->serverFd = createLiveServerSocket(&session->port);
+  if (session->serverFd < 0) {
+    JSObject result;
+    result["localUrl"] = std::string("");
+    result["state"] = "error";
+    result["phase"] = "error";
+    result["error"] = std::string("PROXY_SOCKET");
+    return result;
+  }
+  session->localUrl = "http://127.0.0.1:" + std::to_string(session->port) +
+                      "/live/" + session->token + ".ts";
+  session->fifoPath = "/tmp/nuvio-live-" + session->token + ".ts";
+  unlink(session->fifoPath.c_str());
+  if (mkfifo(session->fifoPath.c_str(), 0600) != 0) {
+    close(session->serverFd);
+    JSObject result;
+    result["localUrl"] = std::string("");
+    result["state"] = "error";
+    result["phase"] = "error";
+    result["error"] = std::string("PROXY_FIFO");
+    return result;
+  }
+  int stderrFd = -1;
+  session->pid = launchLiveFfmpeg(session, startSec, audioTrackIndex, &stderrFd);
+  if (session->pid < 0 || stderrFd < 0) {
+    close(session->serverFd);
+    unlink(session->fifoPath.c_str());
+    JSObject result;
+    result["localUrl"] = std::string("");
+    result["state"] = "error";
+    result["phase"] = "error";
+    result["error"] = std::string("FFMPEG_START");
+    return result;
+  }
+  session->acceptThread = std::thread(liveAcceptLoop, session);
+  session->logThread = std::thread(liveLogLoop, session, stderrFd);
+  {
+    std::lock_guard<std::mutex> lock(gLiveMutex);
+    gLiveSessions[id] = session;
+  }
+  return liveStatusObject(session);
+}
+
+void stopLiveSession(const std::shared_ptr<LiveSession>& session) {
+  if (!session) return;
+  session->stopping = true;
+  if (session->serverFd >= 0) {
+    shutdown(session->serverFd, SHUT_RDWR);
+    close(session->serverFd);
+    session->serverFd = -1;
+  }
+  if (session->clientFd >= 0) {
+    shutdown(session->clientFd, SHUT_RDWR);
+    close(session->clientFd);
+    session->clientFd = -1;
+  }
+  if (session->pid > 0) {
+    kill(session->pid, SIGTERM);
+    kill(session->pid, SIGKILL);
+  }
+  if (session->acceptThread.joinable()) session->acceptThread.join();
+  if (session->logThread.joinable()) session->logThread.join();
+  unlink(session->fifoPath.c_str());
+}
+
+bool stopLiveById(const std::string& id) {
+  std::shared_ptr<LiveSession> session;
+  {
+    std::lock_guard<std::mutex> lock(gLiveMutex);
+    const auto it = gLiveSessions.find(id);
+    if (it == gLiveSessions.end()) return false;
+    session = it->second;
+    gLiveSessions.erase(it);
+  }
+  stopLiveSession(session);
+  return true;
+}
+
+JSObject restartLiveSession(const std::string& id, double startSec,
+                            int audioTrackIndex, int audioTrackCount, int generation) {
+  auto existing = findLiveSession(id);
+  if (!existing) {
+    JSObject result;
+    result["localUrl"] = std::string("");
+    result["state"] = "error";
+    result["phase"] = "error";
+    result["error"] = std::string("UNKNOWN_SESSION");
+    return result;
+  }
+  const std::string url = existing->url;
+  const std::string headers = existing->headers;
+  stopLiveById(id);
+  return startLiveSession(id, url, headers, startSec, audioTrackIndex, audioTrackCount, generation);
+}
+
 NuvioMediaProxy::NuvioMediaProxy() {
   cleanupStaleProxyFiles();
   // Verifies that the packaged binary resolves only the packaged libav* build.
@@ -1195,6 +1666,12 @@ NuvioMediaProxy::NuvioMediaProxy() {
 }
 
 NuvioMediaProxy::~NuvioMediaProxy() noexcept {
+  std::vector<std::string> liveIds;
+  {
+    std::lock_guard<std::mutex> lock(gLiveMutex);
+    for (const auto& entry : gLiveSessions) liveIds.push_back(entry.first);
+  }
+  for (const auto& id : liveIds) stopLiveById(id);
   std::vector<std::string> ids;
   {
     std::lock_guard<std::mutex> lock(gSessionsMutex);
@@ -1215,48 +1692,20 @@ JSObject NuvioMediaProxy::startProxy(JSObject config) {
   const double audioTrack = valueOr<double>(config, "audioTrackIndex", -1);
   const double audioTracks = valueOr<double>(config, "audioTrackCount", 0);
   const double generationValue = valueOr<double>(config, "generation", 1);
-
   if (sessionId.empty() || url.empty()) {
-    return errorResult("Missing sessionId or url");
+    JSObject result;
+    result["localUrl"] = std::string("");
+    result["state"] = "error";
+    result["phase"] = "error";
+    result["error"] = std::string("INVALID_CONFIG");
+    return result;
   }
-
-  {
-    std::lock_guard<std::mutex> lock(gSessionsMutex);
-    const auto existing = gSessions.find(sessionId);
-    if (existing != gSessions.end()) {
-      return statusObject(existing->second);
-    }
-  }
-
-  const std::string binary = bundledPath(FFMPEG_BINARY);
-  if (access(binary.c_str(), X_OK) != 0) {
-    return errorResult("Bundled ffmpeg is missing or not executable: " + binary);
-  }
-
-  auto session = std::make_shared<ProxySession>();
-  session->id = sessionId;
-  session->url = url;
-  session->headers = headers;
-  session->audioTrackIndex = audioTrack >= 0 ? static_cast<int>(audioTrack) : -1;
-  session->audioTrackCount = audioTracks > 0 ? static_cast<int>(audioTracks) : 0;
-  const std::string idPart = safeSessionId(sessionId);
-  session->cachePath = "/tmp/nuvio-proxy-" + idPart + ".mkv";
-  session->localUrl = "file://" + session->cachePath;
-  session->logPath = "/tmp/nuvio-proxy-" + idPart + ".log";
-
-  cleanupFiles(session);
-
-  {
-    std::lock_guard<std::mutex> lock(gSessionsMutex);
-    gSessions[sessionId] = session;
-  }
-
-  // One invocation, one bounded segment. The generation must be the same
-  // token the JS waiter uses, including after several source opens.
+  stopLiveById(sessionId);
   const int generation = generationValue > 0 ? static_cast<int>(generationValue) : 1;
-  beginSegment(session, startTimeSec, session->audioTrackIndex,
-               session->audioTrackCount, generation);
-  return statusObject(session);
+  return startLiveSession(sessionId, url, headers, startTimeSec,
+                          audioTrack >= 0 ? static_cast<int>(audioTrack) : -1,
+                          audioTracks > 0 ? static_cast<int>(audioTracks) : 0,
+                          generation);
 }
 
 JSObject NuvioMediaProxy::preparePlayback(JSObject config) {
@@ -1265,37 +1714,20 @@ JSObject NuvioMediaProxy::preparePlayback(JSObject config) {
   const double audioTrack = valueOr<double>(config, "audioTrackIndex", -1);
   const double audioTracks = valueOr<double>(config, "audioTrackCount", 0);
   const double generationValue = valueOr<double>(config, "generation", 1);
-
-  std::shared_ptr<ProxySession> session;
-  {
-    std::lock_guard<std::mutex> lock(gSessionsMutex);
-    const auto it = gSessions.find(sessionId);
-    if (it != gSessions.end()) {
-      session = it->second;
-    }
-  }
-  if (!session) {
-    return errorResult("Unknown sessionId: " + sessionId);
-  }
-
   const int generation = generationValue > 0 ? static_cast<int>(generationValue) : 1;
-  beginSegment(session, startTimeSec,
-               audioTrack >= 0 ? static_cast<int>(audioTrack) : -1,
-               audioTracks > 0 ? static_cast<int>(audioTracks) : 0,
-               generation);
-  // No master gate and no fatal error on rebuild: a failed seek/audio switch is
-  // recoverable, and any older complete segment remains usable.
-  return statusObject(session);
+  return restartLiveSession(sessionId, startTimeSec,
+                            audioTrack >= 0 ? static_cast<int>(audioTrack) : -1,
+                            audioTracks > 0 ? static_cast<int>(audioTracks) : 0,
+                            generation);
 }
 
 bool NuvioMediaProxy::stopProxy(std::string sessionId) {
+  if (stopLiveById(sessionId)) return true;
   std::shared_ptr<ProxySession> session;
   {
     std::lock_guard<std::mutex> lock(gSessionsMutex);
     const auto it = gSessions.find(sessionId);
-    if (it == gSessions.end()) {
-      return false;
-    }
+    if (it == gSessions.end()) return false;
     session = it->second;
     gSessions.erase(it);
   }
@@ -1304,31 +1736,37 @@ bool NuvioMediaProxy::stopProxy(std::string sessionId) {
 }
 
 JSObject NuvioMediaProxy::proxyStatus(std::string sessionId) {
+  auto live = findLiveSession(sessionId);
+  if (live) return liveStatusObject(live);
   std::shared_ptr<ProxySession> session;
   {
     std::lock_guard<std::mutex> lock(gSessionsMutex);
     const auto it = gSessions.find(sessionId);
-    if (it != gSessions.end()) {
-      session = it->second;
+    if (it == gSessions.end()) {
+      JSObject missing;
+      missing["localUrl"] = std::string("");
+      missing["state"] = "missing";
+      missing["phase"] = "missing";
+      missing["error"] = std::string("Unknown sessionId: ") + sessionId;
+      return missing;
     }
-  }
-  if (!session) {
-    return baseResult("missing");
+    session = it->second;
   }
   return statusObject(session);
 }
 
 std::string NuvioMediaProxy::readProxyLog(std::string sessionId) {
+  auto live = findLiveSession(sessionId);
+  if (live) {
+    std::lock_guard<std::mutex> lock(live->mutex);
+    return live->logTail;
+  }
   std::shared_ptr<ProxySession> session;
   {
     std::lock_guard<std::mutex> lock(gSessionsMutex);
     const auto it = gSessions.find(sessionId);
-    if (it != gSessions.end()) {
-      session = it->second;
-    }
-  }
-  if (!session) {
-    return std::string();
+    if (it == gSessions.end()) return std::string();
+    session = it->second;
   }
   std::lock_guard<std::mutex> lock(session->mutex);
   return combinedLogTailLocked(session);
